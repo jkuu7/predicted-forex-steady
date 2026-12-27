@@ -24,8 +24,8 @@ if (!KEY || !COMMIT8) throw new Error('set CT_API_KEY and RACE_COMMIT8');
 // symbol, frankfurter codes to build the pair price from USD-base rates,
 // and the pair's share of equity at full size.
 const PAIRS = [
-  { symbol: 'EUR-USD.MASSIVE_FX', num: null, den: 'EUR', weight: 0.04 },
-  { symbol: 'GBP-USD.MASSIVE_FX', num: null, den: 'GBP', weight: 0.035 },
+  { symbol: 'EUR-USD.MASSIVE_FX', alt: 'EUR-USD.KRAKEN', num: null, den: 'EUR', weight: 0.04 },
+  { symbol: 'GBP-USD.MASSIVE_FX', alt: 'GBP-USD.KRAKEN', num: null, den: 'GBP', weight: 0.035 },
   { symbol: 'AUD-USD.MASSIVE_FX', num: null, den: 'AUD', weight: 0.03 },
   { symbol: 'USD-JPY.MASSIVE_FX', num: 'JPY', den: null, weight: 0.04 },
   { symbol: 'USD-CHF.MASSIVE_FX', num: 'CHF', den: null, weight: 0.03 },
@@ -97,7 +97,10 @@ async function trendPrices() {
         }).filter((v) => Number.isFinite(v) && v > 0);
         const last = series[series.length - 1];
         const before = series[Math.max(0, series.length - 1 - TREND_LOOKBACK)];
-        out[pair.symbol] = { price: last, trend: Math.log(last / before) };
+        const base = pair.symbol.split('-')[0];
+        const lastRates = json.rates[days[days.length - 1]];
+        const baseUsd = base === 'USD' ? 1 : 1 / lastRates[base];
+        out[pair.symbol] = { price: last, baseUsd, trend: Math.log(last / before) };
       }
       return out;
     } catch {
@@ -109,11 +112,21 @@ async function trendPrices() {
 
 function positionQty(items, symbol) {
   const item = items.find((p) => p.symbol === symbol);
-  if (!item) return { qty: 0, price: null };
+  if (!item) return { qty: 0, price: null, marketValue: 0 };
   let qty = Number(item.qty ?? item.quantity ?? item.position_qty ?? 0);
   if (item.side === 'short' && qty > 0) qty = -qty;
   const price = Number(item.current_price ?? item.mark_price ?? item.price ?? NaN);
-  return { qty, price: Number.isFinite(price) && price > 0 ? price : null };
+  const marketValue = Number(item.market_value ?? NaN);
+  return {
+    qty,
+    price: Number.isFinite(price) && price > 0 ? price : null,
+    marketValue: Number.isFinite(marketValue) ? marketValue : 0,
+  };
+}
+function pairPosition(items, pair) {
+  const main = positionQty(items, pair.symbol);
+  const alt = pair.alt ? positionQty(items, pair.alt) : { qty: 0, marketValue: 0 };
+  return { qty: main.qty + alt.qty, marketValue: main.marketValue + alt.marketValue };
 }
 
 async function place(state, symbol, side, qtyUnits) {
@@ -133,7 +146,8 @@ async function place(state, symbol, side, qtyUnits) {
     });
     const order = json.order || json;
     console.log(new Date().toISOString(), clientOrderId, side, qty, symbol,
-      '->', status, order.status || json.code || '', 'filled', order.filled_qty ?? '');
+      '->', status, order.status || json.code || '', json.details?.reason || '',
+      'filled', order.filled_qty ?? '');
     if (status < 300) return order;
     const maxQty = Number(json.details?.max_qty);
     if (Number.isFinite(maxQty) && maxQty >= 1 && maxQty < qty) qty = Math.floor(maxQty);
@@ -166,8 +180,10 @@ async function manage() {
   const flatten = async (why) => {
     console.log('flatten:', why);
     for (const pair of PAIRS) {
-      const { qty } = positionQty(items, pair.symbol);
-      if (qty !== 0) await place(state, pair.symbol, qty > 0 ? 'sell' : 'buy', Math.abs(qty));
+      for (const symbol of [pair.symbol, pair.alt].filter(Boolean)) {
+        const { qty } = positionQty(items, symbol);
+        if (qty !== 0) await place(state, symbol, qty > 0 ? 'sell' : 'buy', Math.abs(qty));
+      }
     }
   };
 
@@ -187,16 +203,22 @@ async function manage() {
   saveState(state);
 
   for (const pair of PAIRS) {
-    const { price, trend } = trends[pair.symbol];
+    const { baseUsd, trend } = trends[pair.symbol];
     const sign = Math.abs(trend) < TREND_FLOOR ? 0 : Math.sign(trend);
     const targetNotional = sign * pair.weight * equity * state.ramp;
-    const held = positionQty(items, pair.symbol);
-    const mark = held.price || price;
-    const heldNotional = held.qty * mark;
-    const delta = targetNotional - heldNotional;
+    const held = pairPosition(items, pair);
+    const delta = targetNotional - held.marketValue;
     // Only trade a meaningful step, so fills are deliberate, not churn.
+    // Order qty is in base-currency units, so convert the USD delta by
+    // the base currency's USD price (1 for USD-base pairs).
     if (Math.abs(delta) < 0.004 * equity) continue;
-    await place(state, pair.symbol, delta > 0 ? 'buy' : 'sell', Math.abs(delta) / mark);
+    const side = delta > 0 ? 'buy' : 'sell';
+    const qty = Math.abs(delta) / baseUsd;
+    const order = await place(state, pair.symbol, side, qty);
+    if (!order && pair.alt) {
+      console.log('retrying on alt venue', pair.alt);
+      await place(state, pair.alt, side, qty);
+    }
   }
 }
 
